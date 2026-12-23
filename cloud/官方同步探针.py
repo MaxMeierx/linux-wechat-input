@@ -7,6 +7,7 @@ import fcntl
 import ctypes
 import ctypes.util
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,6 @@ import secrets
 import subprocess
 import tempfile
 import time
-import urllib.request
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
@@ -127,17 +127,56 @@ def snappy_decompress(data):
     return output.raw[:size.value]
 
 class Probe:
+    HOST = "wetype.weixin.qq.com"
+    conn = None   # 持久 HTTPS 连接；复用可省去每次请求的 TCP/TLS 握手（类级默认，兼容 __new__ 构造）
+
     def __init__(self, identity):
         self.identity = identity
         self.key = shared_key(identity)
         self.offset = 0
         self.task = 1
-        self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def timestamp(self):
         return int(time.time()*1000)+self.offset
 
     def request(self, path, plain, command=None, service_command=4814):
+        encrypted = path != "/timestamp"
+        body, headers = self.prepare(path, plain, command, service_command)
+        data, compression = self.send(path, body, headers)
+        return self.finish(data, compression, encrypted)
+
+    def send(self, path, body, headers):
+        """在持久连接上发送请求。复用的连接可能已被服务端静默关闭，此时重建
+        连接并重发一次；超时和新连接上的失败不重发，避免同一请求被处理两次。
+        非 200 响应按网络错误抛出，不当作业务数据解密。"""
+        for attempt in (0, 1):
+            reused = self.conn is not None
+            try:
+                if self.conn is None:
+                    self.conn = http.client.HTTPSConnection(self.HOST, timeout=getattr(self,"timeout",20))
+                self.conn.request("POST", path, body, headers)
+                response = self.conn.getresponse()
+                data = response.read(2*1024*1024+1)
+                if response.status != 200:
+                    raise ConnectionError("HTTP %d" % response.status)
+                if len(data) > 2*1024*1024:
+                    self.close()   # 响应没读完，连接不能再用
+                return data, response.headers.get("Kb-CompressionType", "1")
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+                self.close()
+                if not reused or attempt:
+                    raise
+            except BaseException:
+                self.close()
+                raise
+
+    def close(self):
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+    def prepare(self, path, plain, command=None, service_command=4814):
+        """加密请求体并生成签名请求头；返回 (body, headers)。"""
         encrypted = path != "/timestamp"
         body = aes(plain, self.key, True) if encrypted else plain
         headers = {"Kb-OsType":"1", "Kb-Version":VERSION, "Kb-SystemVersion":"34",
@@ -149,11 +188,12 @@ class Probe:
             headers.update({"Kb-Uin":str(self.identity["uin"]), "Kb-CmdId":str(service_command), "Kb-SubCmdId":str(command), "Kb-SharedKeySuffix":self.key[-4:].decode()})
             order = ["Kb-OsType", "Kb-Version", "Kb-Scene", "Kb-CmdId", "Kb-SubCmdId", "Kb-TimeStamp", "Kb-BodyMd5", "Kb-Uin", "Kb-TraceId", "Kb-TaskId"]
             headers["Kb-Sign"] = hashlib.sha256(("".join(headers[k] for k in order)+SALT).encode()).hexdigest().upper()
-        with self.http.open(urllib.request.Request("https://wetype.weixin.qq.com"+path, data=body, headers=headers), timeout=getattr(self,"timeout",20)) as response:
-            data = response.read(2*1024*1024+1)
-            if len(data)>2*1024*1024:
-                raise ValueError("response too large")
-            compression = response.headers.get("Kb-CompressionType", "1")
+        return body, headers
+
+    def finish(self, data, compression, encrypted=True):
+        """解密、解压响应，并推进任务序号。"""
+        if len(data)>2*1024*1024:
+            raise ValueError("response too large")
         if encrypted:
             data = aes(data, self.key, False)
         if compression == "2":

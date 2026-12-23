@@ -10,8 +10,18 @@
 
 namespace fcitx {
 
-enum class PinyinScheme { FullPinyin, Flypy };
-FCITX_CONFIG_ENUM_NAME_WITH_I18N(PinyinScheme, N_("全拼"), N_("小鹤双拼"));
+enum class PinyinScheme { FullPinyin, Flypy, NatureCode };
+FCITX_CONFIG_ENUM_NAME_WITH_I18N(PinyinScheme, N_("全拼"), N_("小鹤双拼"), N_("自然码双拼"));
+
+// 官方 3.5.4 SessionConfig.DoublePinSolution：0=全拼，3=小鹤，5=自然码。
+inline int doublePinSolution(PinyinScheme scheme) {
+    switch (scheme) {
+    case PinyinScheme::Flypy: return 3;
+    case PinyinScheme::NatureCode: return 5;
+    default: return 0;
+    }
+}
+inline bool isDoublePin(PinyinScheme scheme) { return doublePinSolution(scheme) != 0; }
 
 FCITX_CONFIGURATION(WeTypeConfig,
     OptionWithAnnotation<PinyinScheme, PinyinSchemeI18NAnnotation> pinyinScheme{
@@ -24,6 +34,12 @@ FCITX_CONFIGURATION(WeTypeConfig,
         this, "ArrowKeysMoveCursor", "方向键左右移动拼音光标", true};
     Option<bool> readlineKeyBindings{
         this, "ReadlineKeyBindings", "启用 Readline 快捷键 (Ctrl+A/E/B/F/D/H/K/U, Alt+B/F)", true};
+    // 语音输入：默认不设按键即关闭；按住说话、松开结束。
+    KeyListOption voiceInputKey{
+        this, "VoiceInputKey", "语音输入快捷键", {},
+        KeyListConstrain({KeyConstrainFlag::AllowModifierLess, KeyConstrainFlag::AllowModifierOnly})};
+    Option<bool> voiceInputGlobal{
+        this, "VoiceInputGlobal", "在所有输入法及英文状态下均可使用语音输入", false};
     KeyListOption prevPage{
         this, "PrevPage", "上一页",
         {Key(FcitxKey_minus), Key(FcitxKey_KP_Subtract), Key(FcitxKey_Up), Key(FcitxKey_Page_Up)},
@@ -48,6 +64,12 @@ FCITX_CONFIGURATION(WeTypeConfig,
         this, "NextRow", "下一候选行",
         {Key(FcitxKey_Down), Key(FcitxKey_n, KeyState::Ctrl), Key(FcitxKey_Down, KeyState::Ctrl)},
         KeyListConstrain(KeyConstrainFlag::AllowModifierLess)};
+
+    // 候选优化与选词增强设置
+    Option<bool> undoCommitOnBackspace{
+        this, "UndoCommitOnBackspace", "退格键撤销刚上屏的词并恢复候选 (误按退格恢复)", true};
+    Option<bool> promoteUserSelection{
+        this, "PromoteUserSelection", "优先置顶用户所选候选词 (减少重复选词)", true};
 
     // 模糊音设置 (19 组，与微信输入法官方一致)
     Option<bool> fuzzyZ_ZH{this, "Fuzzy_Z_ZH", "模糊音：z = zh", false};
